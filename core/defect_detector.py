@@ -24,13 +24,34 @@ from models.deeplabv3_plus import get_deeplabv3_plus, load_pretrained_model
 
 
 class DefectDetector:
+    _instance = None
+    _model_path = None
+    
+    def __new__(cls, *args, **kwargs):
+        model_path = kwargs.get('model_path') if kwargs else None
+        if len(args) > 0:
+            model_path = args[0]
+        
+        if cls._instance is None or cls._model_path != model_path:
+            cls._instance = super().__new__(cls)
+            cls._model_path = model_path
+            cls._instance._initialized = False
+        return cls._instance
+    
     def __init__(
         self,
         model_path: Optional[str] = None,
         device: Optional[torch.device] = None,
         config: Optional[Dict] = None
     ):
+        if self._initialized:
+            return
+        
         ensure_dirs()
+        
+        self._model = None
+        self._model_loaded = False
+        self._model_path = model_path
         
         if device is None:
             self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -44,23 +65,6 @@ class DefectDetector:
         self.backbone = config.get('backbone', MODEL_CONFIG['backbone'])
         self.output_stride = config.get('output_stride', MODEL_CONFIG['output_stride'])
         
-        if model_path and os.path.exists(model_path):
-            self.model = load_pretrained_model(
-                model_path=model_path,
-                num_classes=self.num_classes,
-                backbone=self.backbone,
-                output_stride=self.output_stride,
-                device=self.device
-            )
-        else:
-            self.model = get_deeplabv3_plus(
-                num_classes=self.num_classes,
-                backbone=self.backbone,
-                pretrained=False,
-                output_stride=self.output_stride
-            ).to(self.device)
-            self.model.eval()
-        
         self.preprocessor = ImagePreprocessor()
         self.postprocessor = ImagePostprocessor()
         self.database = DefectDatabase()
@@ -68,6 +72,38 @@ class DefectDetector:
         self.defect_color = VISUALIZATION_CONFIG['defect_color']
         self.border_color = VISUALIZATION_CONFIG['border_color']
         self.border_thickness = VISUALIZATION_CONFIG['border_thickness']
+        
+        self._initialized = True
+    
+    def _load_model(self):
+        if self._model_loaded:
+            return
+        
+        if self._model_path and os.path.exists(self._model_path):
+            self._model = load_pretrained_model(
+                model_path=self._model_path,
+                num_classes=self.num_classes,
+                backbone=self.backbone,
+                output_stride=self.output_stride,
+                device=self.device
+            )
+        else:
+            self._model = get_deeplabv3_plus(
+                num_classes=self.num_classes,
+                backbone=self.backbone,
+                pretrained=False,
+                output_stride=self.output_stride
+            ).to(self.device)
+            self._model.eval()
+        
+        self._model_loaded = True
+        print(f"[*] 模型已加载: {self._model_path or '默认模型'}")
+    
+    @property
+    def model(self):
+        if not self._model_loaded:
+            self._load_model()
+        return self._model
     
     def detect_single_image(
         self,

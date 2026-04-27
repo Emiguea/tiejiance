@@ -8,8 +8,9 @@ from typing import Optional
 project_root = Path(__file__).resolve().parent
 sys.path.insert(0, str(project_root))
 
-from config.config import ensure_dirs
+from config.config import ensure_dirs, PATHS
 from core.defect_detector import DefectDetector
+from utils.database import DefectDatabase
 
 
 def print_banner():
@@ -125,8 +126,8 @@ def detect_directory(args):
 def show_history(args):
     print(f"\n[*] 获取检测历史记录...")
     
-    detector = DefectDetector()
-    records = detector.get_history_records(limit=args.limit, offset=args.offset)
+    database = DefectDatabase()
+    records = database.get_all_detection_records(limit=args.limit, offset=args.offset)
     
     if not records:
         print("[!] 暂无检测记录")
@@ -147,7 +148,7 @@ def show_history(args):
 def search_history(args):
     print(f"\n[*] 搜索检测记录...")
     
-    detector = DefectDetector()
+    database = DefectDatabase()
     
     start_time = None
     if args.start_time:
@@ -167,7 +168,7 @@ def search_history(args):
     if args.has_defects is not None:
         has_defects = args.has_defects
     
-    records = detector.search_history(
+    records = database.search_detection_records(
         image_name=args.image_name,
         start_time=start_time,
         end_time=end_time,
@@ -191,8 +192,8 @@ def search_history(args):
 def show_detail(args):
     print(f"\n[*] 获取检测详情, ID: {args.detection_id}")
     
-    detector = DefectDetector()
-    record = detector.get_detection_detail(args.detection_id)
+    database = DefectDatabase()
+    record = database.get_detection_record(args.detection_id)
     
     if record is None:
         print("[!] 未找到该检测记录")
@@ -232,16 +233,59 @@ def show_detail(args):
 def generate_report(args):
     print(f"\n[*] 生成检测报告, ID: {args.detection_id}")
     
-    detector = DefectDetector()
+    database = DefectDatabase()
+    record = database.get_detection_record(args.detection_id)
+    
+    if record is None:
+        print("[!] 检测记录不存在")
+        return
+    
+    output_path = args.output
+    if output_path is None:
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        output_path = os.path.join(
+            PATHS['results_dir'],
+            f'report_{args.detection_id}_{timestamp}.txt'
+        )
     
     try:
-        report_path = detector.generate_report(
-            detection_id=args.detection_id,
-            output_path=args.output
-        )
-        print(f"[+] 报告已生成: {report_path}")
-    except ValueError as e:
-        print(f"[!] {e}")
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write('=' * 60 + '\n')
+            f.write('铁质材料缺陷检测报告\n')
+            f.write('=' * 60 + '\n\n')
+            
+            f.write('【基本信息】\n')
+            f.write(f'  检测ID: {record["id"]}\n')
+            f.write(f'  图像名称: {record["image_name"]}\n')
+            f.write(f'  图像路径: {record["image_path"]}\n')
+            f.write(f'  图像尺寸: {record["image_width"]} x {record["image_height"]}\n')
+            f.write(f'  检测时间: {record["detection_time"]}\n')
+            f.write(f'  使用模型: {record["model_used"]}\n\n')
+            
+            f.write('【检测结果】\n')
+            f.write(f'  缺陷总数: {record["total_defects"]} 个\n')
+            f.write(f'  总缺陷面积: {record["total_defect_area"]} 像素\n')
+            f.write(f'  缺陷占比: {record["defect_ratio"]:.4%}\n\n')
+            
+            if record['defects']:
+                f.write('【缺陷详情】\n')
+                for i, defect in enumerate(record['defects'], 1):
+                    f.write(f'\n  缺陷 {i}:\n')
+                    f.write(f'    - 面积: {defect["area"]} 像素\n')
+                    f.write(f'    - 位置: ({defect["x"]}, {defect["y"]})\n')
+                    f.write(f'    - 尺寸: {defect["width"]} x {defect["height"]}\n')
+                    f.write(f'    - 中心点: ({defect["center_x"]:.2f}, {defect["center_y"]:.2f})\n')
+                    f.write(f'    - 边界框: ({defect["bbox"][0]}, {defect["bbox"][1]}) - ({defect["bbox"][2]}, {defect["bbox"][3]})\n')
+            
+            if record['notes']:
+                f.write('\n【备注】\n')
+                f.write(f'  {record["notes"]}\n')
+            
+            f.write('\n' + '=' * 60 + '\n')
+            f.write('报告生成完毕\n')
+            f.write('=' * 60 + '\n')
+        
+        print(f"[+] 报告已生成: {output_path}")
     except Exception as e:
         print(f"[!] 生成报告失败: {str(e)}")
 
@@ -249,8 +293,8 @@ def generate_report(args):
 def show_statistics(args):
     print(f"\n[*] 获取统计信息...")
     
-    detector = DefectDetector()
-    stats = detector.get_statistics()
+    database = DefectDatabase()
+    stats = database.get_statistics()
     
     print(f"\n[+] 系统统计信息:")
     print("=" * 40)
