@@ -2,10 +2,13 @@ import os
 import torch
 import cv2
 import numpy as np
+import threading
+import weakref
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple, Union
+from typing import List, Dict, Optional, Tuple, Union, Any
 from datetime import datetime
 import sys
+import gc
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from config.config import (
@@ -33,35 +36,114 @@ except ImportError as e:
     TIMM_AVAILABLE = False
 
 
-class DefectDetector:
-    _instance = None
-    _model_path = None
+def _get_model_cache_key(
+    model_path: Optional[str],
+    num_classes: int,
+    backbone: str,
+    output_stride: int,
+    use_enhanced_model: bool,
+    use_panet: bool,
+    use_attention_aspp: bool,
+    device_str: str
+) -> str:
+    parts = [
+        f"mp:{model_path or 'default'}",
+        f"nc:{num_classes}",
+        f"bb:{backbone}",
+        f"os:{output_stride}",
+        f"em:{use_enhanced_model}",
+        f"pn:{use_panet}",
+        f"aa:{use_attention_aspp}",
+        f"dev:{device_str}"
+    ]
+    return "|".join(parts)
+
+
+def _release_model_resources(model: Any) -> None:
+    if model is None:
+        return
+    try:
+        if hasattr(model, 'cpu'):
+            model.cpu()
+        del model
+    except Exception:
+        pass
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    gc.collect()
+
+
+class ModelCache:
+    _instance: Optional['ModelCache'] = None
+    _lock = threading.RLock()
     
-    def __new__(cls, *args, **kwargs):
-        model_path = kwargs.get('model_path') if kwargs else None
-        if len(args) > 0:
-            model_path = args[0]
-        
-        if cls._instance is None or cls._model_path != model_path:
-            cls._instance = super().__new__(cls)
-            cls._model_path = model_path
-            cls._instance._initialized = False
+    def __new__(cls) -> 'ModelCache':
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
+                    cls._instance._initialized = False
         return cls._instance
+    
+    def __init__(self):
+        if self._initialized:
+            return
+        self._cache: Dict[str, Any] = {}
+        self._lock = threading.RLock()
+        self._initialized = True
+    
+    def get(self, key: str) -> Optional[Any]:
+        with self._lock:
+            return self._cache.get(key)
+    
+    def put(self, key: str, model: Any) -> None:
+        with self._lock:
+            if key in self._cache:
+                old_model = self._cache[key]
+                _release_model_resources(old_model)
+            self._cache[key] = model
+    
+    def remove(self, key: str) -> bool:
+        with self._lock:
+            if key in self._cache:
+                model = self._cache.pop(key)
+                _release_model_resources(model)
+                return True
+            return False
+    
+    def clear(self) -> None:
+        with self._lock:
+            for model in self._cache.values():
+                _release_model_resources(model)
+            self._cache.clear()
+    
+    def get_cache_info(self) -> Dict[str, int]:
+        with self._lock:
+            return {'cached_models': len(self._cache)}
+
+
+class DefectDetector:
+    _global_instance: Optional['DefectDetector'] = None
+    _global_lock = threading.RLock()
     
     def __init__(
         self,
         model_path: Optional[str] = None,
         device: Optional[torch.device] = None,
-        config: Optional[Dict] = None
+        config: Optional[Dict] = None,
+        use_model_cache: bool = True
     ):
-        if self._initialized:
-            return
-        
         ensure_dirs()
         
         self._model = None
         self._model_loaded = False
         self._model_path = model_path
+        self._use_model_cache = use_model_cache
+        self._model_cache_key: Optional[str] = None
+        self._lock = threading.RLock()
         
         if device is None:
             self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -99,16 +181,25 @@ class DefectDetector:
         self.defect_color = VISUALIZATION_CONFIG['defect_color']
         self.border_color = VISUALIZATION_CONFIG['border_color']
         self.border_thickness = VISUALIZATION_CONFIG['border_thickness']
-        
-        self._initialized = True
     
-    def _load_model(self):
-        if self._model_loaded:
-            return
+    def _compute_cache_key(self) -> str:
+        return _get_model_cache_key(
+            model_path=self._model_path,
+            num_classes=self.num_classes,
+            backbone=self.backbone,
+            output_stride=self.output_stride,
+            use_enhanced_model=self.use_enhanced_model,
+            use_panet=self.use_panet,
+            use_attention_aspp=self.use_attention_aspp,
+            device_str=str(self.device)
+        )
+    
+    def _create_model(self) -> Tuple[Any, str]:
+        model_type = "原版 DeepLabV3+"
         
         if self.use_enhanced_model:
             if self._model_path and os.path.exists(self._model_path):
-                self._model = load_pretrained_enhanced_model(
+                model = load_pretrained_enhanced_model(
                     model_path=self._model_path,
                     num_classes=self.num_classes,
                     backbone=self.backbone,
@@ -119,7 +210,7 @@ class DefectDetector:
                 )
                 model_type = "增强版 DeepLabV3+"
             else:
-                self._model = get_enhanced_deeplabv3_plus(
+                model = get_enhanced_deeplabv3_plus(
                     num_classes=self.num_classes,
                     backbone=self.backbone,
                     pretrained=True,
@@ -127,11 +218,11 @@ class DefectDetector:
                     use_panet=self.use_panet,
                     use_attention_aspp=self.use_attention_aspp
                 ).to(self.device)
-                self._model.eval()
+                model.eval()
                 model_type = "增强版 DeepLabV3+ (预训练骨干)"
         else:
             if self._model_path and os.path.exists(self._model_path):
-                self._model = load_pretrained_model(
+                model = load_pretrained_model(
                     model_path=self._model_path,
                     num_classes=self.num_classes,
                     backbone=self.backbone,
@@ -140,28 +231,74 @@ class DefectDetector:
                 )
                 model_type = "原版 DeepLabV3+"
             else:
-                self._model = get_deeplabv3_plus(
+                model = get_deeplabv3_plus(
                     num_classes=self.num_classes,
                     backbone=self.backbone,
                     pretrained=False,
                     output_stride=self.output_stride
                 ).to(self.device)
-                self._model.eval()
+                model.eval()
                 model_type = "原版 DeepLabV3+"
         
-        self._model_loaded = True
-        print(f"[*] 模型已加载: {self._model_path or '默认模型'}")
-        print(f"    类型: {model_type}")
-        print(f"    骨干网络: {self.backbone}")
-        if self.use_enhanced_model:
-            print(f"    PANet特征金字塔: {'启用' if self.use_panet else '禁用'}")
-            print(f"    ASPP注意力门控: {'启用' if self.use_attention_aspp else '禁用'}")
+        return model, model_type
+    
+    def _load_model(self):
+        with self._lock:
+            if self._model_loaded and self._model is not None:
+                return
+            
+            if self._use_model_cache:
+                cache_key = self._compute_cache_key()
+                cache = ModelCache()
+                cached_model = cache.get(cache_key)
+                
+                if cached_model is not None:
+                    self._model = cached_model
+                    self._model_loaded = True
+                    self._model_cache_key = cache_key
+                    print(f"[*] 模型已从缓存加载")
+                    return
+            
+            model, model_type = self._create_model()
+            self._model = model
+            self._model_loaded = True
+            
+            if self._use_model_cache:
+                cache_key = self._compute_cache_key()
+                cache = ModelCache()
+                cache.put(cache_key, model)
+                self._model_cache_key = cache_key
+            
+            print(f"[*] 模型已加载: {self._model_path or '默认模型'}")
+            print(f"    类型: {model_type}")
+            print(f"    骨干网络: {self.backbone}")
+            print(f"    设备: {self.device}")
+            if self.use_enhanced_model:
+                print(f"    PANet特征金字塔: {'启用' if self.use_panet else '禁用'}")
+                print(f"    ASPP注意力门控: {'启用' if self.use_attention_aspp else '禁用'}")
     
     @property
     def model(self):
         if not self._model_loaded:
             self._load_model()
         return self._model
+    
+    def release(self) -> None:
+        with self._lock:
+            if self._model_cache_key and self._use_model_cache:
+                cache = ModelCache()
+                cache.remove(self._model_cache_key)
+                self._model_cache_key = None
+            
+            if self._model is not None:
+                _release_model_resources(self._model)
+                self._model = None
+            
+            self._model_loaded = False
+            print("[*] 模型资源已释放")
+    
+    def is_model_loaded(self) -> bool:
+        return self._model_loaded and self._model is not None
     
     def detect_single_image(
         self,
@@ -418,3 +555,28 @@ class DefectDetector:
             f.write('=' * 60 + '\n')
         
         return output_path
+    
+    @classmethod
+    def get_global_instance(cls) -> 'DefectDetector':
+        with cls._global_lock:
+            if cls._global_instance is None:
+                cls._global_instance = cls()
+            return cls._global_instance
+    
+    @classmethod
+    def clear_global_instance(cls) -> None:
+        with cls._global_lock:
+            if cls._global_instance is not None:
+                cls._global_instance.release()
+                cls._global_instance = None
+
+
+def clear_model_cache() -> None:
+    cache = ModelCache()
+    cache.clear()
+    print("[*] 所有缓存的模型已清理")
+
+
+def get_model_cache_info() -> Dict[str, int]:
+    cache = ModelCache()
+    return cache.get_cache_info()
