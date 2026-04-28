@@ -6,9 +6,27 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 MODEL_CONFIG = {
     'num_classes': 2,
     'input_size': (512, 512),
-    'backbone': 'resnet50',
+    'backbone': 'efficientnet_b4',
     'output_stride': 16,
     'pretrained': True,
+    'use_enhanced_model': True,
+    'use_panet': True,
+    'use_attention_aspp': True,
+}
+
+BACKBONE_MAPPING = {
+    'resnet50': 'resnet50',
+    'resnet101': 'resnet101',
+    'efficientnet_b0': 'efficientnet_b0',
+    'efficientnet_b1': 'efficientnet_b1',
+    'efficientnet_b2': 'efficientnet_b2',
+    'efficientnet_b3': 'efficientnet_b3',
+    'efficientnet_b4': 'efficientnet_b4',
+    'efficientnet_b5': 'efficientnet_b5',
+    'convnext_tiny': 'convnext_tiny',
+    'convnext_small': 'convnext_small',
+    'convnext_base': 'convnext_base',
+    'convnext_large': 'convnext_large',
 }
 
 IMAGE_CONFIG = {

@@ -21,6 +21,16 @@ from utils.data_processing import (
 )
 from utils.database import DefectDatabase
 from models.deeplabv3_plus import get_deeplabv3_plus, load_pretrained_model
+try:
+    from models.enhanced_deeplabv3_plus import (
+        get_enhanced_deeplabv3_plus, 
+        load_pretrained_enhanced_model,
+        TIMM_AVAILABLE
+    )
+    ENHANCED_MODEL_AVAILABLE = True
+except ImportError as e:
+    ENHANCED_MODEL_AVAILABLE = False
+    TIMM_AVAILABLE = False
 
 
 class DefectDetector:
@@ -64,6 +74,23 @@ class DefectDetector:
         self.num_classes = config.get('num_classes', MODEL_CONFIG['num_classes'])
         self.backbone = config.get('backbone', MODEL_CONFIG['backbone'])
         self.output_stride = config.get('output_stride', MODEL_CONFIG['output_stride'])
+        self.use_enhanced_model = config.get(
+            'use_enhanced_model', 
+            MODEL_CONFIG.get('use_enhanced_model', False)
+        )
+        self.use_panet = config.get(
+            'use_panet', 
+            MODEL_CONFIG.get('use_panet', True)
+        )
+        self.use_attention_aspp = config.get(
+            'use_attention_aspp', 
+            MODEL_CONFIG.get('use_attention_aspp', True)
+        )
+        
+        if self.use_enhanced_model and not ENHANCED_MODEL_AVAILABLE:
+            print("[!] 增强版模型不可用，将使用原版 DeepLabV3+")
+            print(f"    原因: timm 库未安装，请运行: pip install timm>=0.6.0")
+            self.use_enhanced_model = False
         
         self.preprocessor = ImagePreprocessor()
         self.postprocessor = ImagePostprocessor()
@@ -79,25 +106,56 @@ class DefectDetector:
         if self._model_loaded:
             return
         
-        if self._model_path and os.path.exists(self._model_path):
-            self._model = load_pretrained_model(
-                model_path=self._model_path,
-                num_classes=self.num_classes,
-                backbone=self.backbone,
-                output_stride=self.output_stride,
-                device=self.device
-            )
+        if self.use_enhanced_model:
+            if self._model_path and os.path.exists(self._model_path):
+                self._model = load_pretrained_enhanced_model(
+                    model_path=self._model_path,
+                    num_classes=self.num_classes,
+                    backbone=self.backbone,
+                    output_stride=self.output_stride,
+                    use_panet=self.use_panet,
+                    use_attention_aspp=self.use_attention_aspp,
+                    device=self.device
+                )
+                model_type = "增强版 DeepLabV3+"
+            else:
+                self._model = get_enhanced_deeplabv3_plus(
+                    num_classes=self.num_classes,
+                    backbone=self.backbone,
+                    pretrained=True,
+                    output_stride=self.output_stride,
+                    use_panet=self.use_panet,
+                    use_attention_aspp=self.use_attention_aspp
+                ).to(self.device)
+                self._model.eval()
+                model_type = "增强版 DeepLabV3+ (预训练骨干)"
         else:
-            self._model = get_deeplabv3_plus(
-                num_classes=self.num_classes,
-                backbone=self.backbone,
-                pretrained=False,
-                output_stride=self.output_stride
-            ).to(self.device)
-            self._model.eval()
+            if self._model_path and os.path.exists(self._model_path):
+                self._model = load_pretrained_model(
+                    model_path=self._model_path,
+                    num_classes=self.num_classes,
+                    backbone=self.backbone,
+                    output_stride=self.output_stride,
+                    device=self.device
+                )
+                model_type = "原版 DeepLabV3+"
+            else:
+                self._model = get_deeplabv3_plus(
+                    num_classes=self.num_classes,
+                    backbone=self.backbone,
+                    pretrained=False,
+                    output_stride=self.output_stride
+                ).to(self.device)
+                self._model.eval()
+                model_type = "原版 DeepLabV3+"
         
         self._model_loaded = True
         print(f"[*] 模型已加载: {self._model_path or '默认模型'}")
+        print(f"    类型: {model_type}")
+        print(f"    骨干网络: {self.backbone}")
+        if self.use_enhanced_model:
+            print(f"    PANet特征金字塔: {'启用' if self.use_panet else '禁用'}")
+            print(f"    ASPP注意力门控: {'启用' if self.use_attention_aspp else '禁用'}")
     
     @property
     def model(self):
